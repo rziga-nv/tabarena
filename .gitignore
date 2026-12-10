@@ -164,6 +164,7 @@ AutogluonModels/
 /scripts/generated_website_artifacts/
 /scripts/generated_beyondarena_website_artifacts/
 
+/experiments/
 /tmp_scripts/
 
 # Generated eval / plot / website artifacts (never committed)

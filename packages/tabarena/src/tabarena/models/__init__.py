@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         KumoTabularModel,
         KumoTabularSmallModel,
     )
+    from tabarena.models.kumo_tabular_v2.model import KumoTabularMediumV2Model
     from tabarena.models.lattice.model import LatticeModel, LatticeTinyModel
     from tabarena.models.lgbm_prep_fte.model import LGBMPrepFTE25Model, LGBMPrepModel
     from tabarena.models.lightpfn.model import LightPFNModel
@@ -82,6 +83,7 @@ _LAZY_CLASSES: dict[str, str] = {
     "InprioraModel": "tabarena.models.inpriora.model",
     "KNNNewModel": "tabarena.models.knn.model",
     "KumoTabularMediumModel": "tabarena.models.kumo_tabular.model",
+    "KumoTabularMediumV2Model": "tabarena.models.kumo_tabular_v2.model",
     "KumoTabularModel": "tabarena.models.kumo_tabular.model",
     "KumoTabularSmallModel": "tabarena.models.kumo_tabular.model",
     "LatticeModel": "tabarena.models.lattice.model",

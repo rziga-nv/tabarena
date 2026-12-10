@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from time import perf_counter
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 from autogluon.core.constants import BINARY, MULTICLASS, REGRESSION
 from autogluon.core.models.abstract import SharedWeights
 from autogluon.tabular.models.abstract.abstract_torch_model import AbstractTorchModel
+
+from tabarena.models._timing import model_timing_enabled, record_model_phase, time_model_phase, timed_model_call
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -53,6 +57,41 @@ def stack_member_contexts(x_context, y_context, context_index):
     """One context per ensemble member along a leading axis, which the library reads as the ensemble."""
     index = context_index.flatten()
     return x_context[index].unflatten(0, context_index.shape), y_context[index].unflatten(0, context_index.shape)
+
+
+@contextmanager
+def _time_uncached_prediction(network, device):
+    """Split SDM's uncached call at the shared network's forward boundaries."""
+    if not model_timing_enabled():
+        yield
+        return
+
+    import torch
+
+    def timestamp():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        return perf_counter()
+
+    boundary = timestamp()
+    forwards = 0
+
+    def before_forward(*_):
+        nonlocal boundary
+        now = timestamp()
+        record_model_phase("sdm_between_forwards" if forwards else "sdm_before_network", now - boundary)
+        boundary = now
+
+    def after_forward(*_):
+        nonlocal boundary, forwards
+        now = timestamp()
+        record_model_phase("sdm_network", now - boundary)
+        boundary = now
+        forwards += 1
+
+    with network.register_forward_pre_hook(before_forward), network.register_forward_hook(after_forward):
+        yield
+    record_model_phase("sdm_after_network", timestamp() - boundary)
 
 
 class KumoTabularModel(AbstractTorchModel):
@@ -123,6 +162,7 @@ class KumoTabularModel(AbstractTorchModel):
     default_num_estimators: ClassVar[int] = 16
     default_max_context_size: ClassVar[int] = 200_000
 
+    @timed_model_call("fit")
     def _fit(self, X: pd.DataFrame, y: pd.Series, num_cpus: int = 1, num_gpus: int = 0, **kwargs):
         """Fit preprocessing and cache the context, or keep only the context rows (``cache_context=False``).
 
@@ -137,16 +177,18 @@ class KumoTabularModel(AbstractTorchModel):
 
         configure_cuda_allocator(pinned_cache=True)
         task = "regression" if self.problem_type == REGRESSION else "classification"
-        network = _estimators.load_network(task=task, size=self.size, device=self._resolve_fit_device(num_gpus))
+        with time_model_phase("get_shared_network"):
+            network = _estimators.load_network(task=task, size=self.size, device=self._resolve_fit_device(num_gpus))
         device = next(network.parameters()).device
         self.model = _estimators.FittedNetwork(task=task, size=self.size, network=network)
 
-        X = self.preprocess(X, y=y)
-        # AutoGluon hands binary columns over as integers; the library then treats them as categorical.
-        self._stypes = sdm.infer_stypes(X, _low_cardinality="infer")
-        x_context = sdm.TableTensor.from_pandas(df=X, stypes=self._stypes)
-        target_stype = "numerical" if task == "regression" else "categorical"
-        y_context = sdm.TableTensor.from_pandas(df=y.rename(_TARGET).to_frame(), stypes={_TARGET: target_stype})
+        with time_model_phase("encode_context_table"):
+            X = self.preprocess(X, y=y)
+            # AutoGluon hands binary columns over as integers; SDM treats them as categorical.
+            self._stypes = sdm.infer_stypes(X, _low_cardinality="infer")
+            x_context = sdm.TableTensor.from_pandas(df=X, stypes=self._stypes)
+            target_stype = "numerical" if task == "regression" else "categorical"
+            y_context = sdm.TableTensor.from_pandas(df=y.rename(_TARGET).to_frame(), stypes={_TARGET: target_stype})
         # Include target classes absent from this fold in batch estimates.
         self._y_metadata = y_context[:0].cpu()
         if task == "classification":
@@ -167,25 +209,30 @@ class KumoTabularModel(AbstractTorchModel):
         num_estimators = params["num_estimators"]
         self._context_subsampled = context_index is not None
         self._num_cpus = num_cpus
-        estimator = self.model.estimator()
+        with time_model_phase("build_sdm_estimator"):
+            estimator = self.model.estimator()
         if not params["cache_context"]:
             # Indices rather than the stacked subsamples, so the context is held once.
             self.model.context = (x_context, y_context, context_index)
             member_context = x_context if context_index is None else x_context[: context_index.size(1)]
-            self._estimator_batch_size = self._resolve_estimator_batch_size(estimator, member_context, device)
+            with time_model_phase("estimate_batch_size"):
+                self._estimator_batch_size = self._resolve_estimator_batch_size(estimator, member_context, device)
             return
         if self._context_subsampled:
             x_context, y_context = stack_member_contexts(x_context, y_context, context_index)
             num_estimators = None
-        x_context = x_context.to(device)
-        y_context = y_context.to(device)
-        batch_size = self._resolve_estimator_batch_size(estimator, x_context, device)
+        with time_model_phase("move_context_to_device"):
+            x_context = x_context.to(device)
+            y_context = y_context.to(device)
+        with time_model_phase("estimate_batch_size"):
+            batch_size = self._resolve_estimator_batch_size(estimator, x_context, device)
         self._estimator_batch_size = batch_size
         generator = torch.Generator(device).manual_seed(self.random_seed) if isinstance(self.random_seed, int) else None
         previous_threads = torch.get_num_threads()
         try:
             torch.set_num_threads(num_cpus)
             with (
+                time_model_phase("build_sdm_context_cache"),
                 torch.inference_mode(),
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
             ):
@@ -197,7 +244,8 @@ class KumoTabularModel(AbstractTorchModel):
                     generator=generator,
                 )
             # Multi-member fits already offload to pinned CPU memory; also offload singleton fits.
-            self.model.cache = estimator._cache.cpu()
+            with time_model_phase("offload_context_cache"):
+                self.model.cache = estimator._cache.cpu()
             # Query batch estimation only needs feature and target metadata.
             self._x_metadata = sdm.TableTensor.from_tensor(torch.empty(0, x_context.size(-1), device="cpu"))
         finally:
@@ -252,13 +300,15 @@ class KumoTabularModel(AbstractTorchModel):
             memory_budget=2 * budget,
         )
 
+    @timed_model_call("predict")
     def _predict_proba(self, X: pd.DataFrame, **kwargs) -> np.ndarray:
         import sdm
         import torch
 
         device = torch.device(self.get_device())
-        X = self.preprocess(X, **kwargs)
-        query = sdm.TableTensor.from_pandas(df=X, stypes=self._stypes, device=device)
+        with time_model_phase("encode_query_table"):
+            X = self.preprocess(X, **kwargs)
+            query = sdm.TableTensor.from_pandas(df=X, stypes=self._stypes, device=device)
         labels, values = self._predict_values(query, device=device)
         if self.problem_type == REGRESSION:
             return values[:, 0]
@@ -294,8 +344,10 @@ class KumoTabularModel(AbstractTorchModel):
         if self._context_subsampled:
             x_query = x_query.expand(params["num_estimators"], *x_query.size())
         # Built outside inference mode, where ``unflatten`` reaches ``TableTensor`` undecomposed and fails.
-        uncached = None if params["cache_context"] else self._uncached_context(device)
-        estimator = self.model.estimator()
+        with time_model_phase("move_context_to_device"):
+            uncached = None if params["cache_context"] else self._uncached_context(device)
+        with time_model_phase("build_sdm_estimator"):
+            estimator = self.model.estimator()
         previous_threads = torch.get_num_threads()
         try:
             torch.set_num_threads(self._num_cpus)
@@ -303,11 +355,17 @@ class KumoTabularModel(AbstractTorchModel):
                 torch.inference_mode(),
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
             ):
-                out = estimator.predict(x_query) if uncached is None else estimator(x_query=x_query, **uncached)
-                if self.problem_type == REGRESSION:
-                    values = out.numerical.float().mean(dim=-1, keepdim=True)
-                    return [_TARGET], values.cpu().numpy()
-                return list(out.columns[sdm.Stype.numerical]), out.numerical.float().cpu().numpy()
+                if uncached is None:
+                    with time_model_phase("sdm_cached_predict"):
+                        out = estimator.predict(x_query)
+                else:
+                    with _time_uncached_prediction(self.model.network, device):
+                        out = estimator(x_query=x_query, **uncached)
+                with time_model_phase("reduce_and_copy_predictions"):
+                    if self.problem_type == REGRESSION:
+                        values = out.numerical.float().mean(dim=-1, keepdim=True)
+                        return [_TARGET], values.cpu().numpy()
+                    return list(out.columns[sdm.Stype.numerical]), out.numerical.float().cpu().numpy()
         finally:
             torch.set_num_threads(previous_threads)
 

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, ClassVar
 from autogluon.core.models.abstract import SharedWeights
 from autogluon.tabular.models.abstract.abstract_torch_model import AbstractTorchModel
 
+from tabarena.models._timing import time_model_phase, timed_model_call
 from tabarena.models._weights import SharedWeightsClassSettings
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class CausiloModelBase(AbstractTorchModel):
     #: Knobs that make the warm-up's dummy fit cheap without touching the network.
     cheap_hyperparameters: ClassVar[dict] = {"n_estimators": 1}
 
+    @timed_model_call("fit")
     def _fit(self, X, y, X_val=None, y_val=None, time_limit=None, num_cpus=1, num_gpus=0, **kwargs):
         import torch
         from causilo import CausiloClassifier, CausiloRegressor
@@ -71,26 +73,34 @@ class CausiloModelBase(AbstractTorchModel):
             # "auto" places the network on the first visible GPU like "cuda", and the estimator's own
             # pickle records it, so a saved GPU fit also restores on a host without one.
             library_device = "auto" if device == "cuda" else device
-            self.model = cls(device=library_device, model_version=self.model_version, **params)
-            self._prepare_estimator(self.model)
-            self.model.fit(self.preprocess(X, is_train=True), y)
+            with time_model_phase("build_causilo_estimator"):
+                self.model = cls(device=library_device, model_version=self.model_version, **params)
+            with time_model_phase("attach_engine_and_shared_network"):
+                self._prepare_estimator(self.model)
+            with time_model_phase("preprocess_context_table"):
+                X = self.preprocess(X, is_train=True)
+            with time_model_phase("prepare_causilo_context"):
+                self.model.fit(X, y)
         finally:
             torch.set_num_threads(previous_threads)
 
     def _prepare_estimator(self, estimator) -> None:
         """Hook between constructing the library's estimator and fitting it."""
 
+    @timed_model_call("predict")
     def _predict_proba(self, X, **kwargs):
         import numpy as np
         import torch
 
-        X = self.preprocess(X, **kwargs)
+        with time_model_phase("preprocess_query_table"):
+            X = self.preprocess(X, **kwargs)
         previous_threads = torch.get_num_threads()
         try:
             torch.set_num_threads(self._inference_threads)
-            if self.problem_type == "regression":
-                return self.model.predict(X)
-            proba = self.model.predict_proba(X)
+            with time_model_phase("causilo_predict"):
+                if self.problem_type == "regression":
+                    return self.model.predict(X)
+                proba = self.model.predict_proba(X)
         finally:
             torch.set_num_threads(previous_threads)
         # The library returns one column per class of the fitted labels; a fold's training rows can miss
