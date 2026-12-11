@@ -1,4 +1,4 @@
-"""Run Kumo Medium, its v2 wrapper, and Causilo 1.5 on TabArena Airfoil r0f0."""
+"""Run Kumo Medium, its v2 wrapper, and Causilo 1.5 on a TabArena r0f0 split."""
 
 from __future__ import annotations
 
@@ -10,21 +10,22 @@ from tabarena.benchmark.task.metadata import TaskSubset
 from tabarena.contexts import TabArenaContext
 
 MODELS = ("Kumo-Tabular-Medium", "Kumo-Tabular-Medium-v2", "Causilo-1.5")
+DEFAULT_DATASET = "airfoil_self_noise"
 DEFAULT_RESULTS = Path(__file__).resolve().parents[1] / "experiments" / "airfoil_kumo_causilo"
 
 
-def run_benchmark(models: tuple[str, ...], results_dir: Path) -> list[dict]:
-    """Fit the requested registry models on the same official Airfoil split."""
+def run_benchmark(models: tuple[str, ...], results_dir: Path, *, dataset: str = DEFAULT_DATASET) -> list[dict]:
+    """Fit the requested registry models on the same official outer split."""
     experiments = TabArenaV0pt1ExperimentBundle(models=[(model, 0) for model in models]).build_experiments(num_gpus=1)
     results = TabArenaContext().build_and_run_jobs(
         experiments,
-        task_subset=TaskSubset(dataset_names=["airfoil_self_noise"], split_indices=["r0f0"]),
+        task_subset=TaskSubset(dataset_names=[dataset], split_indices=["r0f0"]),
         expname=results_dir,
         register=False,
         cache_mode="ignore",
     )
     if len(results) != len(models):
-        raise RuntimeError(f"Expected {len(models)} Airfoil results, got {len(results)}.")
+        raise RuntimeError(f"Expected {len(models)} {dataset} results, got {len(results)}.")
     return results
 
 

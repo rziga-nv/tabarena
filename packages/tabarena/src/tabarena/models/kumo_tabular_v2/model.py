@@ -13,6 +13,7 @@ from tabarena.models._timing import model_timing_enabled, record_model_phase, ti
 
 if TYPE_CHECKING:
     import pandas as pd
+    from sdm.models import KumoTabular
 
 _TARGET = "__target__"
 #: Smallest query pass the out-of-memory fallback in ``_predict_values`` splits down to.
@@ -94,6 +95,37 @@ def _time_uncached_prediction(network, device):
     record_model_phase("sdm_after_network", timestamp() - boundary)
 
 
+@contextmanager
+def _time_cached_forwards(network, device):
+    """Time the cached network calls without fencing SDM's overlapping cache transfers."""
+    if not model_timing_enabled():
+        yield
+        return
+    if device.type != "cuda":
+        with _time_uncached_prediction(network, device):
+            yield
+        return
+
+    import torch
+
+    starts, ends = [], []
+
+    def record_event(events):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(torch.cuda.current_stream(device))
+        events.append(event)
+
+    with (
+        network.register_forward_pre_hook(lambda *_: record_event(starts)),
+        network.register_forward_hook(lambda *_: record_event(ends)),
+    ):
+        yield
+    if ends:
+        ends[-1].synchronize()
+        seconds = sum(start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)) / 1000
+        record_model_phase("sdm_network", seconds)
+
+
 class KumoTabularMediumV2Model(AbstractTorchModel):
     """Experimental TabArena wrapper for NVIDIA's Kumo Tabular Medium checkpoint.
 
@@ -118,11 +150,12 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
     (default 200,000), each member uses its own random context subsample. Prediction retries CUDA
     out-of-memory errors with smaller query passes; the allocator uses expandable segments.
 
-    With ``cache_context=False``, ``fit`` keeps only the context rows and every predict call runs the
+    With ``cache_context=False``, ``fit`` keeps the raw context rows and every predict call runs the
     library's stateless forward over context and query, so no KV cache is held in host memory; the
     predictions match the cached path up to floating-point rounding. TabArena's config fits the bagged fold
     models this way, since each predicts its out-of-fold rows once and is then dropped (``refit_folds``), and
     turns the cache back on for the refit model through ``ag.refit_hyperparameters``.
+    Each uncached child reuses the SDM estimator it built to size its batches.
     """
 
     ag_key = "TA-KUMO-TABULAR-MEDIUM-V2"
@@ -161,6 +194,8 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
     #: The number of estimators used by the Medium checkpoint's benchmark config.
     default_num_estimators: ClassVar[int] = 8
     default_max_context_size: ClassVar[int] = 200_000
+    # Keep the live SDM object outside FittedNetwork, which AutoGluon walks to detach shared weights.
+    _uncached_estimator: KumoTabular | None = None
 
     @timed_model_call("fit")
     def _fit(self, X: pd.DataFrame, y: pd.Series, num_cpus: int = 1, num_gpus: int = 0, **kwargs):
@@ -175,6 +210,7 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
         from tabarena.models.kumo_tabular_v2 import _estimators
         from tabarena.models.warmup import configure_cuda_allocator
 
+        self._uncached_estimator = None
         configure_cuda_allocator(pinned_cache=True)
         task = "regression" if self.problem_type == REGRESSION else "classification"
         with time_model_phase("get_shared_network"):
@@ -209,8 +245,7 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
         num_estimators = params["num_estimators"]
         self._context_subsampled = context_index is not None
         self._num_cpus = num_cpus
-        with time_model_phase("build_sdm_estimator"):
-            estimator = self.model.estimator()
+        estimator = self._get_estimator(reuse=not params["cache_context"])
         if not params["cache_context"]:
             # Indices rather than the stacked subsamples, so the context is held once.
             self.model.context = (x_context, y_context, context_index)
@@ -235,6 +270,7 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
                 time_model_phase("build_sdm_context_cache"),
                 torch.inference_mode(),
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
+                _time_cached_forwards(network, device),
             ):
                 estimator.fit(
                     x=x_context,
@@ -250,6 +286,16 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
             self._x_metadata = sdm.TableTensor.from_tensor(torch.empty(0, x_context.size(-1), device="cpu"))
         finally:
             torch.set_num_threads(previous_threads)
+
+    def _get_estimator(self, *, reuse: bool) -> KumoTabular:
+        estimator = self._uncached_estimator
+        if reuse and estimator is not None and estimator.models[self.model.task] is self.model.network:
+            return estimator
+        with time_model_phase("build_sdm_estimator"):
+            estimator = self.model.estimator()
+        if reuse:
+            self._uncached_estimator = estimator
+        return estimator
 
     def _resolve_estimator_batch_size(self, estimator, x_context, device) -> int:
         """``estimator_batch_size``, else SDM's memory-based estimate on CUDA and one member at a time on the CPU.
@@ -346,8 +392,7 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
         # Built outside inference mode, where ``unflatten`` reaches ``TableTensor`` undecomposed and fails.
         with time_model_phase("move_context_to_device"):
             uncached = None if params["cache_context"] else self._uncached_context(device)
-        with time_model_phase("build_sdm_estimator"):
-            estimator = self.model.estimator()
+        estimator = self._get_estimator(reuse=uncached is not None)
         previous_threads = torch.get_num_threads()
         try:
             torch.set_num_threads(self._num_cpus)
@@ -356,7 +401,7 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
             ):
                 if uncached is None:
-                    with time_model_phase("sdm_cached_predict"):
+                    with time_model_phase("sdm_cached_predict"), _time_cached_forwards(self.model.network, device):
                         out = estimator.predict(x_query)
                 else:
                     with _time_uncached_prediction(self.model.network, device):
@@ -411,7 +456,24 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
             super().set_device(device)
         finally:
             self.model.cache, self.model.context = cache, context
+            estimator = self._uncached_estimator
+            if estimator is not None and estimator.models[self.model.task] is not self.model.network:
+                self._uncached_estimator = None
         self.model.move_processors(device)
+
+    def __getstate__(self) -> dict:
+        state = super().__getstate__()
+        state.pop("_uncached_estimator", None)
+        return state
+
+    def reduce_memory_size(
+        self, remove_fit: bool = True, remove_info: bool = False, requires_save: bool = True, **kwargs
+    ):
+        super().reduce_memory_size(
+            remove_fit=remove_fit, remove_info=remove_info, requires_save=requires_save, **kwargs
+        )
+        if remove_fit:
+            self._uncached_estimator = None
 
     def _more_tags(self) -> dict:
         return {"can_refit_full": True}
