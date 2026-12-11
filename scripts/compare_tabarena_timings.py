@@ -59,10 +59,12 @@ def resolve_models(values, registry) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
-def benchmark_pair(context, experiment, dataset, split, output_dir) -> dict[str, Timing]:
+def benchmark_pair(context, experiment, dataset, split, output_dir, *, user_tasks=None) -> dict[str, Timing]:
     jobs = context.build_jobs([experiment], task_subset=TaskSubset(dataset_names=[dataset], split_indices=[split]))
     with collect_forward_timings() as forwards:
-        results = context.run_jobs(jobs, expname=output_dir, register=False, cache_mode="ignore", debug_mode=True)
+        results = context.run_jobs(
+            jobs, expname=output_dir, register=False, cache_mode="ignore", debug_mode=True, user_tasks=user_tasks
+        )
     if len(results) != 1:
         raise RuntimeError(f"Expected one result for {dataset}/{experiment.name}, got {len(results)}.")
 
