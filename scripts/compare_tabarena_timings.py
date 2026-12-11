@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
-from scripts.run_kumo_causilo import DEFAULT_DATASET
 
 from tabarena.benchmark.experiment import TabArenaV0pt1ExperimentBundle
 from tabarena.benchmark.task.metadata import TaskSubset
@@ -20,6 +19,7 @@ from tabarena.models._registry import get_model_registry
 from tabarena.models._timing import ModelTimingMixin, collect_forward_timings
 
 STAGES = ("Fit", "Predict", "Fit + predict")
+DEFAULT_DATASET = "airfoil_self_noise"
 DEFAULT_MODELS = ("Kumo-Tabular-Medium-v2", "Causilo-1.5")
 MODEL_ALIASES = {
     "kumomedium": "Kumo-Tabular-Medium",
