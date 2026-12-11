@@ -1,4 +1,4 @@
-"""Benchmark original Kumo Medium and Causilo 1.5 on a grid of random-noise regression tasks.
+"""Benchmark original Kumo Medium and Causilo 1.5 on a grid or a list of random-noise tasks.
 
 Run as python -m scripts.benchmark_tabarena_size_grid from the repository root.
 """
@@ -25,24 +25,35 @@ DEFAULT_ROWS = (500, 1_500, 5_000)
 DEFAULT_COLUMNS = (5, 50, 200)
 
 
-def make_task(rows: int, columns: int, seed: int, cache_dir: Path):
-    """Create pure Gaussian features and targets, with a shared split seed across widths."""
+def make_task(rows: int, columns: int, seed: int, cache_dir: Path, *, classes: int | None = None):
+    """Create Gaussian features and independent targets with a shared split seed across widths."""
     rng = np.random.default_rng([seed, rows, columns])
     frame = pd.DataFrame(
         rng.standard_normal((rows, columns), dtype=np.float32), columns=[f"feature_{i}" for i in range(columns)]
     )
-    frame["target"] = rng.standard_normal(rows, dtype=np.float32)
-
     indices = np.random.default_rng([seed, rows]).permutation(rows)
     n_train = 2 * rows // 3
     splits = {0: {0: (indices[:n_train].tolist(), indices[n_train:].tolist())}}
-    task = UserTask(task_name=f"noise_{rows}x{columns}_seed{seed}", task_cache_path=cache_dir)
-    wrapper = task.create_task(dataset=frame, target_feature="target", problem_type="regression", splits=splits)
+    task_name = f"noise_{rows}x{columns}_seed{seed}"
+    if classes is None:
+        problem_type = "regression"
+        frame["target"] = rng.standard_normal(rows, dtype=np.float32)
+    else:
+        problem_type = "classification"
+        task_name += f"_{classes}classes"
+        # Keep classes balanced within each split, then shuffle labels independently of features.
+        labels = np.concatenate((np.arange(n_train) % classes, np.arange(rows - n_train) % classes))
+        rng.shuffle(labels[:n_train])
+        rng.shuffle(labels[n_train:])
+        frame["target"] = pd.Categorical(labels[np.argsort(indices)])
+
+    task = UserTask(task_name=task_name, task_cache_path=cache_dir)
+    wrapper = task.create_task(dataset=frame, target_feature="target", problem_type=problem_type, splits=splits)
     task.save_task(wrapper)
     return task, wrapper.metadata
 
 
-def plot_heatmaps(table: pd.DataFrame, path: Path) -> None:
+def plot_heatmaps(table: pd.DataFrame, path: Path, *, task_label: str, scatter: bool = False) -> None:
     from matplotlib import pyplot as plt
     from matplotlib.colors import Normalize, TwoSlopeNorm
     from matplotlib.ticker import PercentFormatter
@@ -61,19 +72,27 @@ def plot_heatmaps(table: pd.DataFrame, path: Path) -> None:
     speed_ticks = np.arange(-int(extent), int(extent) + 1)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8), layout="constrained")
-    fig.suptitle("TabArena runtime by synthetic dataset size\nFit + predict · one paired run per cell", fontsize=15)
+    fig.suptitle(f"TabArena runtime by synthetic dataset size\nFit + predict · {task_label}", fontsize=15)
     for ax, (metric, title, is_speed) in zip(axes.flat, panels, strict=True):
-        grid = table.pivot(index="rows", columns="features", values=metric).sort_index().sort_index(axis=1)
-        values = grid.to_numpy(dtype=float)
-        colors = np.log2(values) if is_speed else values
         norm = speed_norm if is_speed else share_norm
         cmap = plt.colormaps["RdBu" if is_speed else "YlGnBu"].with_extremes(bad="#e4e7eb")
-        image = ax.imshow(colors, cmap=cmap, norm=norm, origin="lower", aspect="auto", interpolation="nearest")
+        if scatter:
+            values = table[metric].to_numpy(dtype=float)
+            colors = np.log2(values) if is_speed else values
+            image = ax.scatter(
+                table["features"], table["rows"], c=colors, cmap=cmap, norm=norm, s=85, plotnonfinite=True
+            )
+            ax.set(xscale="log", yscale="log")
+        else:
+            grid = table.pivot(index="rows", columns="features", values=metric).sort_index().sort_index(axis=1)
+            values = grid.to_numpy(dtype=float)
+            colors = np.log2(values) if is_speed else values
+            image = ax.imshow(colors, cmap=cmap, norm=norm, origin="lower", aspect="auto", interpolation="nearest")
+            ax.set_xticks(range(len(grid.columns)), labels=[f"{n:,}" for n in grid.columns])
+            ax.set_yticks(range(len(grid.index)), labels=[f"{n:,}" for n in grid.index])
         ax.set_title(title)
         ax.set_xlabel("Input features")
         ax.set_ylabel("Total rows")
-        ax.set_xticks(range(len(grid.columns)), labels=[f"{n:,}" for n in grid.columns])
-        ax.set_yticks(range(len(grid.index)), labels=[f"{n:,}" for n in grid.index])
 
         colorbar = fig.colorbar(image, ax=ax, fraction=0.045, pad=0.03)
         if is_speed:
@@ -83,6 +102,8 @@ def plot_heatmaps(table: pd.DataFrame, path: Path) -> None:
             colorbar.ax.yaxis.set_major_formatter(PercentFormatter(xmax=1))
             colorbar.set_label("Share of total time")
 
+        if scatter:
+            continue
         for row, column in np.ndindex(values.shape):
             value = values[row, column]
             if np.isfinite(value):
@@ -99,19 +120,43 @@ def plot_heatmaps(table: pd.DataFrame, path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--rows", nargs="+", type=int, default=DEFAULT_ROWS, help="Total row counts for the grid.")
-    parser.add_argument("--columns", nargs="+", type=int, default=DEFAULT_COLUMNS, help="Feature counts for the grid.")
+    parser.add_argument(
+        "--rows", nargs="+", type=int, help=f"Total row counts for the grid. Defaults to {DEFAULT_ROWS}."
+    )
+    parser.add_argument(
+        "--columns", nargs="+", type=int, help=f"Feature counts for the grid. Defaults to {DEFAULT_COLUMNS}."
+    )
+    parser.add_argument("--classes", type=int, help="Generate classification tasks with this many classes in the grid.")
+    parser.add_argument(
+        "--points-csv", type=Path, help="Ordered CSV with rows, features, and classes (blank for regression)."
+    )
     parser.add_argument("--seed", type=int, default=0, help="Random seed. Defaults to %(default)s.")
     parser.add_argument("--output-dir", type=Path, default=Path("experiments/tabarena_noise_size_grid"))
     args = parser.parse_args()
-    if min(args.rows) < 12 or min(args.columns) < 1 or args.seed < 0:
-        parser.error(
-            "Use at least 12 rows (eight training rows for the inner folds), one feature, and a nonnegative seed."
-        )
+    if args.seed < 0:
+        parser.error("Use a nonnegative seed.")
+    if args.points_csv:
+        if args.rows or args.columns or args.classes is not None:
+            parser.error("Choose either --points-csv or the grid options --rows, --columns, and --classes.")
+        columns = {"rows": int, "features": int, "classes": "Int64"}
+        points = pd.read_csv(args.points_csv, usecols=list(columns), dtype=columns)[list(columns)]
+        sizes = [
+            (rows, features, None if pd.isna(classes) else int(classes))
+            for rows, features, classes in points.itertuples(index=False, name=None)
+        ]
+    else:
+        sizes = [
+            (r, c, args.classes)
+            for r, c in product(sorted(set(args.rows or DEFAULT_ROWS)), sorted(set(args.columns or DEFAULT_COLUMNS)))
+        ]
+    if not sizes or len(sizes) != len(set(sizes)):
+        parser.error("Provide at least one shape, with each shape listed once.")
+    for rows, features, classes in sizes:
+        if features < 1 or (classes is not None and classes < 2) or 2 * rows // 3 < 8 * (classes or 1):
+            parser.error("Each shape needs at least one feature and eight training rows, or eight rows per class.")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     measurements_path = args.output_dir / "grid_timings.csv"
-    heatmap_path = args.output_dir / "heatmaps.png"
     experiments = TabArenaV0pt1ExperimentBundle(
         models=[(model, 0) for model in MODELS.values()], sequential_local_fold_fitting=True
     ).build_experiments(num_gpus=1)
@@ -119,10 +164,11 @@ def main() -> None:
 
     records = []
     failures = []
-    sizes = list(product(sorted(set(args.rows)), sorted(set(args.columns))))
-    for cell, (rows, columns) in enumerate(sizes, 1):
-        print(f"\nCell {cell}/{len(sizes)} · {rows:,} rows × {columns:,} input features", flush=True)
-        task, metadata = make_task(rows, columns, args.seed, args.output_dir / "tasks")
+    for cell, (rows, columns, classes) in enumerate(sizes, 1):
+        task_type = "regression" if classes is None else "classification"
+        label = task_type if classes is None else f"{task_type}, {classes} classes"
+        print(f"\nPoint {cell}/{len(sizes)} · {rows:,} rows × {columns:,} input features · {label}", flush=True)
+        task, metadata = make_task(rows, columns, args.seed, args.output_dir / "tasks", classes=classes)
         context = AbstractArenaContext(
             methods=[],
             task_metadata=TaskMetadataCollection.from_source([metadata]),
@@ -130,6 +176,8 @@ def main() -> None:
         )
         split = metadata.splits_metadata["r0f0"]
         record = {
+            "task_type": task_type,
+            "classes": classes,
             "rows": rows,
             "features": columns,
             "train_rows": split.num_instances_train,
@@ -168,8 +216,18 @@ def main() -> None:
         table = pd.DataFrame(records)
         table.to_csv(measurements_path, index=False)
 
-    plot_heatmaps(table, heatmap_path)
-    print(f"\nTimings saved to {measurements_path.resolve()}\nHeatmaps saved to {heatmap_path.resolve()}")
+    if args.points_csv:
+        for task_type, group in table.groupby("task_type", sort=False):
+            plot_heatmaps(
+                group,
+                args.output_dir / f"{task_type}_measurements.png",
+                task_label=task_type.capitalize(),
+                scatter=True,
+            )
+    else:
+        task_label = "Regression" if args.classes is None else f"Classification ({args.classes} classes)"
+        plot_heatmaps(table, args.output_dir / "heatmaps.png", task_label=task_label)
+    print(f"\nTimings saved to {measurements_path.resolve()}")
     if failures:
         raise SystemExit(f"{len(failures)} benchmark run(s) failed. See the errors above.")
 
