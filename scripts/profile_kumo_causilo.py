@@ -7,48 +7,14 @@ from __future__ import annotations
 
 import argparse
 import json
-from contextlib import contextmanager, nullcontext
-from functools import wraps
 from pathlib import Path
 from statistics import median
-from unittest.mock import patch
 
 from scripts.run_kumo_causilo import DEFAULT_DATASET, DEFAULT_RESULTS, MODELS, run_benchmark
 
-from tabarena.models._timing import collect_model_timings, model_timing_enabled, time_model_phase
+from tabarena.models._timing import collect_model_timings
 
 DEFAULT_OUTPUT = DEFAULT_RESULTS.with_name("airfoil_kumo_causilo_model_timings")
-
-
-@contextmanager
-def time_causilo_forwards():
-    """Time the pinned library's direct and bounded-replay forwards on one device."""
-    import torch
-    from causilo.v1_5.execution.recompute import RecomputeRunner
-    from causilo.v1_5.execution.runner import ModelRunner
-
-    def time_forward(method, phase):
-        @wraps(method)
-        def measured(self, *args, **kwargs):
-            if not model_timing_enabled():
-                return method(self, *args, **kwargs)
-
-            device = self.device
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            with time_model_phase(phase):
-                result = method(self, *args, **kwargs)
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-            return result
-
-        return measured
-
-    with (
-        patch.object(ModelRunner, "_predict_direct", time_forward(ModelRunner._predict_direct, "causilo_direct")),
-        patch.object(RecomputeRunner, "__call__", time_forward(RecomputeRunner.__call__, "causilo_replay")),
-    ):
-        yield
 
 
 def stage_calls(calls: list[dict]) -> dict[str, list[dict]]:
@@ -83,16 +49,14 @@ def summarize(runs: list[dict]) -> dict:
             for call in calls:
                 for phase, seconds in call["phases"].items():
                     totals[phase] = totals.get(phase, 0.0) + seconds
-            forward = sum(totals.get(phase, 0.0) for phase in ("sdm_network", "causilo_direct", "causilo_replay"))
-            if stage == "Validation prediction" and forward <= 0:
-                raise RuntimeError("No forward timing was recorded for validation.")
-            causilo_context_only = stage == "Final refit" and "prepare_causilo_context" in totals
-            if forward > 0 or causilo_context_only:
-                totals["forward"] = forward
-                totals["outside_forward"] = totals["wrapper_total"] - forward
-                if stage == "Test prediction":
-                    totals["tabarena_total"] = run["tabarena_test_s"]
-                    totals["tabarena_outside_forward"] = totals["tabarena_total"] - forward
+            forward = totals.get("model_forward", 0.0)
+            if stage in ("Validation prediction", "Test prediction") and forward <= 0:
+                raise RuntimeError(f"No forward timing was recorded for {stage.lower()}.")
+            totals["forward"] = forward
+            totals["outside_forward"] = totals["wrapper_total"] - forward
+            if stage == "Test prediction":
+                totals["tabarena_total"] = run["tabarena_test_s"]
+                totals["tabarena_outside_forward"] = totals["tabarena_total"] - forward
             by_stage.setdefault(stage, []).append(totals)
     summary = {}
     for stage, breakdowns in by_stage.items():
@@ -124,8 +88,7 @@ def main() -> None:
     runs = {model: [] for model in models}
     for repeat in range(args.repeats):
         order = models if repeat % 2 == 0 else models[::-1]
-        causilo_timing = time_causilo_forwards() if "Causilo-1.5" in models else nullcontext()
-        with causilo_timing, collect_model_timings() as calls:
+        with collect_model_timings() as calls:
             results = run_benchmark(order, output_dir / f"run_{repeat + 1}", dataset=args.dataset)
         for model in models:
             ag_name = f"TA-{model}"

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import wraps
+from time import perf_counter
 from typing import TYPE_CHECKING, ClassVar
+from unittest.mock import patch
 
 from autogluon.core.models.abstract import SharedWeights
 from autogluon.tabular.models.abstract.abstract_torch_model import AbstractTorchModel
 
-from tabarena.models._timing import time_model_phase, timed_model_call
+from tabarena.models._timing import ModelTimingMixin, time_model_phase, timed_model_call
 from tabarena.models._weights import SharedWeightsClassSettings
 
 if TYPE_CHECKING:
@@ -79,13 +83,16 @@ class CausiloModelBase(AbstractTorchModel):
                 self._prepare_estimator(self.model)
             with time_model_phase("preprocess_context_table"):
                 X = self.preprocess(X, is_train=True)
-            with time_model_phase("prepare_causilo_context"):
+            with time_model_phase("prepare_causilo_context"), self._model_forward_timing():
                 self.model.fit(X, y)
         finally:
             torch.set_num_threads(previous_threads)
 
     def _prepare_estimator(self, estimator) -> None:
         """Hook between constructing the library's estimator and fitting it."""
+
+    def _model_forward_timing(self):
+        return nullcontext()
 
     @timed_model_call("predict")
     def _predict_proba(self, X, **kwargs):
@@ -97,7 +104,7 @@ class CausiloModelBase(AbstractTorchModel):
         previous_threads = torch.get_num_threads()
         try:
             torch.set_num_threads(self._inference_threads)
-            with time_model_phase("causilo_predict"):
+            with time_model_phase("causilo_predict"), self._model_forward_timing():
                 if self.problem_type == "regression":
                     return self.model.predict(X)
                 proba = self.model.predict_proba(X)
@@ -191,7 +198,7 @@ class CausiloModel(CausiloModelBase):
         self._set_default_param_value("n_estimators", 8)
 
 
-class Causilo15Model(CausiloModelBase):
+class Causilo15Model(ModelTimingMixin, CausiloModelBase):
     """Causilo 1.5 with the library's task-specific ensemble defaults.
 
     Declares no ``shared_weights``: causilo 1.5.1's public loader would fit a declaration, but AutoGluon's
@@ -220,6 +227,47 @@ class Causilo15Model(CausiloModelBase):
     )
     #: The ``share_weights`` switch of ``model_class_settings``, as a declaring wrapper gets it.
     class_settings_cls = SharedWeightsClassSettings
+
+    @contextmanager
+    def _model_forward_timing(self):
+        if not self._forward_timing_enabled():
+            yield
+            return
+
+        import torch
+        from causilo.v1_5.execution.recompute import RecomputeRunner
+        from causilo.v1_5.execution.runner import ModelRunner
+
+        def measure(method, phase):
+            @wraps(method)
+            def timed(runner, *args, **kwargs):
+                device = runner.device
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                start = perf_counter()
+                try:
+                    return method(runner, *args, **kwargs)
+                finally:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    self._record_forward_time(phase, perf_counter() - start)
+
+            return timed
+
+        # The pinned runtime has no public hooks for these neural runner paths.
+        boundaries = (
+            (ModelRunner, "_predict_direct", "causilo_direct"),
+            (RecomputeRunner, "__call__", "causilo_replay"),
+            (ModelRunner, "_build_cache_direct", "causilo_cache_build"),
+            (RecomputeRunner, "build_cache", "causilo_cache_build"),
+            (ModelRunner, "_encode_cached_rows", "causilo_cached_encode"),
+            (ModelRunner, "_predict_native_cached", "causilo_cached_predict"),
+            (RecomputeRunner, "predict_cached_chunks", "causilo_cached_predict"),
+        )
+        with ExitStack() as stack:
+            for runner, name, phase in boundaries:
+                stack.enter_context(patch.object(runner, name, measure(getattr(runner, name), phase)))
+            yield
 
     def _set_default_params(self):
         super()._set_default_params()

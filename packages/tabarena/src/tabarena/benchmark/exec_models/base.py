@@ -9,6 +9,7 @@ from autogluon.features import AutoMLPipelineFeatureGenerator
 
 from tabarena.benchmark.exec_models.utils import _apply_inv_perm, _make_perm
 from tabarena.benchmark.task.metadata import ValidationMetadata
+from tabarena.models._timing import benchmark_stage
 from tabarena.utils.time_utils import Timer
 
 if TYPE_CHECKING:
@@ -509,7 +510,7 @@ class AbstractExecModel:
             # Snapshot after the trackers are entered (the GPU tracker creates the CUDA context) and
             # right before the timer starts, so neither is attributed to the fit.
             before_fit = take_snapshot()
-            with Timer() as timer_fit:
+            with benchmark_stage("Fit"), Timer() as timer_fit:
                 # The frames are this call's own (see above), so the fit may edit them in place.
                 self.fit(X_fit, y_fit, data_owned=True)
             audit_fit = audit_since(before_fit)
@@ -530,12 +531,12 @@ class AbstractExecModel:
         self.pre_predict()
         before_predict = take_snapshot()
         if self.problem_type in ["binary", "multiclass"]:
-            with Timer() as timer_predict:
+            with benchmark_stage("Predict"), Timer() as timer_predict:
                 y_pred_proba = self.predict_proba(X_test)
             audit_predict = audit_since(before_predict)
             y_pred = self.predict_from_proba(y_pred_proba)
         else:
-            with Timer() as timer_predict:
+            with benchmark_stage("Predict"), Timer() as timer_predict:
                 y_pred = self.predict(X_test)
             audit_predict = audit_since(before_predict)
             y_pred_proba = None

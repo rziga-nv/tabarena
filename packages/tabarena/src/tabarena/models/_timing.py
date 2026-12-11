@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -19,6 +20,48 @@ class ModelTiming(TypedDict):
 
 _records: ContextVar[list[ModelTiming] | None] = ContextVar("model_timing_records", default=None)
 _phases: ContextVar[dict[str, float] | None] = ContextVar("model_timing_phases", default=None)
+_benchmark_stage: ContextVar[str | None] = ContextVar("benchmark_stage", default=None)
+_forward_times: ContextVar[dict[str, float] | None] = ContextVar("benchmark_forward_times", default=None)
+
+
+@contextmanager
+def benchmark_stage(stage: str):
+    """Identify the active TabArena wall timer for an in-process profiler."""
+    token = _benchmark_stage.set(stage)
+    try:
+        yield
+    finally:
+        _benchmark_stage.reset(token)
+
+
+@contextmanager
+def collect_forward_timings():
+    """Collect model-owned forward timings by the active TabArena wall timer."""
+    totals = {}
+    token = _forward_times.set(totals)
+    try:
+        yield totals
+    finally:
+        _forward_times.reset(token)
+
+
+class ModelTimingMixin(ABC):
+    """Opt-in interface for models that can isolate their neural forward calls."""
+
+    @abstractmethod
+    def _model_forward_timing(self):
+        """Return a context manager that times this model's native forward calls."""
+
+    def _forward_timing_enabled(self) -> bool:
+        return model_timing_enabled() or (_forward_times.get() is not None and _benchmark_stage.get() is not None)
+
+    def _record_forward_time(self, phase: str, seconds: float) -> None:
+        record_model_phase(phase, seconds)
+        record_model_phase("model_forward", seconds)
+        totals = _forward_times.get()
+        stage = _benchmark_stage.get()
+        if totals is not None and stage is not None:
+            totals[stage] = totals.get(stage, 0.0) + seconds
 
 
 @contextmanager

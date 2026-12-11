@@ -9,7 +9,13 @@ from autogluon.core.constants import BINARY, MULTICLASS, REGRESSION
 from autogluon.core.models.abstract import SharedWeights
 from autogluon.tabular.models.abstract.abstract_torch_model import AbstractTorchModel
 
-from tabarena.models._timing import model_timing_enabled, record_model_phase, time_model_phase, timed_model_call
+from tabarena.models._timing import (
+    ModelTimingMixin,
+    model_timing_enabled,
+    record_model_phase,
+    time_model_phase,
+    timed_model_call,
+)
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -60,73 +66,7 @@ def stack_member_contexts(x_context, y_context, context_index):
     return x_context[index].unflatten(0, context_index.shape), y_context[index].unflatten(0, context_index.shape)
 
 
-@contextmanager
-def _time_uncached_prediction(network, device):
-    """Split SDM's uncached call at the shared network's forward boundaries."""
-    if not model_timing_enabled():
-        yield
-        return
-
-    import torch
-
-    def timestamp():
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        return perf_counter()
-
-    boundary = timestamp()
-    forwards = 0
-
-    def before_forward(*_):
-        nonlocal boundary
-        now = timestamp()
-        record_model_phase("sdm_between_forwards" if forwards else "sdm_before_network", now - boundary)
-        boundary = now
-
-    def after_forward(*_):
-        nonlocal boundary, forwards
-        now = timestamp()
-        record_model_phase("sdm_network", now - boundary)
-        boundary = now
-        forwards += 1
-
-    with network.register_forward_pre_hook(before_forward), network.register_forward_hook(after_forward):
-        yield
-    record_model_phase("sdm_after_network", timestamp() - boundary)
-
-
-@contextmanager
-def _time_cached_forwards(network, device):
-    """Time the cached network calls without fencing SDM's overlapping cache transfers."""
-    if not model_timing_enabled():
-        yield
-        return
-    if device.type != "cuda":
-        with _time_uncached_prediction(network, device):
-            yield
-        return
-
-    import torch
-
-    starts, ends = [], []
-
-    def record_event(events):
-        event = torch.cuda.Event(enable_timing=True)
-        event.record(torch.cuda.current_stream(device))
-        events.append(event)
-
-    with (
-        network.register_forward_pre_hook(lambda *_: record_event(starts)),
-        network.register_forward_hook(lambda *_: record_event(ends)),
-    ):
-        yield
-    if ends:
-        ends[-1].synchronize()
-        seconds = sum(start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)) / 1000
-        record_model_phase("sdm_network", seconds)
-
-
-class KumoTabularMediumV2Model(AbstractTorchModel):
+class KumoTabularMediumV2Model(ModelTimingMixin, AbstractTorchModel):
     """Experimental TabArena wrapper for NVIDIA's Kumo Tabular Medium checkpoint.
 
     An interleaved row/column encoder (induced set attention across rows per feature group, then
@@ -196,6 +136,69 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
     default_max_context_size: ClassVar[int] = 200_000
     # Keep the live SDM object outside FittedNetwork, which AutoGluon walks to detach shared weights.
     _uncached_estimator: KumoTabular | None = None
+
+    @contextmanager
+    def _model_forward_timing(self):
+        if not self._forward_timing_enabled():
+            yield
+            return
+
+        network = self.model.network
+        device = next(network.parameters()).device
+        # For the detailed uncached profile, also time the surrounding recipe and packing.
+        if device.type != "cuda" or (model_timing_enabled() and not self._get_model_params()["cache_context"]):
+            with self._time_network_and_recipe(network, device):
+                yield
+            return
+
+        import torch
+
+        starts, ends = [], []
+
+        def record_event(events):
+            event = torch.cuda.Event(enable_timing=True)
+            event.record(torch.cuda.current_stream(device))
+            events.append(event)
+
+        # A device-wide fence between forwards would serialize SDM's overlapping cache transfers.
+        with (
+            network.register_forward_pre_hook(lambda *_: record_event(starts)),
+            network.register_forward_hook(lambda *_: record_event(ends)),
+        ):
+            yield
+        if ends:
+            ends[-1].synchronize()
+            seconds = sum(start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)) / 1000
+            self._record_forward_time("sdm_network", seconds)
+
+    @contextmanager
+    def _time_network_and_recipe(self, network, device):
+        import torch
+
+        def timestamp():
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            return perf_counter()
+
+        boundary = timestamp()
+        forwards = 0
+
+        def before_forward(*_):
+            nonlocal boundary
+            now = timestamp()
+            record_model_phase("sdm_between_forwards" if forwards else "sdm_before_network", now - boundary)
+            boundary = now
+
+        def after_forward(*_):
+            nonlocal boundary, forwards
+            now = timestamp()
+            self._record_forward_time("sdm_network", now - boundary)
+            boundary = now
+            forwards += 1
+
+        with network.register_forward_pre_hook(before_forward), network.register_forward_hook(after_forward):
+            yield
+        record_model_phase("sdm_after_network", timestamp() - boundary)
 
     @timed_model_call("fit")
     def _fit(self, X: pd.DataFrame, y: pd.Series, num_cpus: int = 1, num_gpus: int = 0, **kwargs):
@@ -268,9 +271,9 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
             torch.set_num_threads(num_cpus)
             with (
                 time_model_phase("build_sdm_context_cache"),
+                self._model_forward_timing(),
                 torch.inference_mode(),
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
-                _time_cached_forwards(network, device),
             ):
                 estimator.fit(
                     x=x_context,
@@ -401,10 +404,10 @@ class KumoTabularMediumV2Model(AbstractTorchModel):
                 torch.amp.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"),
             ):
                 if uncached is None:
-                    with time_model_phase("sdm_cached_predict"), _time_cached_forwards(self.model.network, device):
+                    with time_model_phase("sdm_cached_predict"), self._model_forward_timing():
                         out = estimator.predict(x_query)
                 else:
-                    with _time_uncached_prediction(self.model.network, device):
+                    with self._model_forward_timing():
                         out = estimator(x_query=x_query, **uncached)
                 with time_model_phase("reduce_and_copy_predictions"):
                     if self.problem_type == REGRESSION:
